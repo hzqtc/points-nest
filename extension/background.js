@@ -3,7 +3,7 @@
  * Chrome Extension background service worker.
  */
 
-importScripts("storage.js");
+importScripts("storage.js", "expiry.js");
 
 let cachedBalances = null;
 let isCacheLoaded = false;
@@ -23,6 +23,7 @@ moveOldStorage(() =>
       const data = pendingQueue.shift();
       processScrapedData(data);
     }
+    updateBadge();
   }),
 );
 
@@ -35,7 +36,22 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
     if (change.newValue) cachedBalances[accountKey] = change.newValue;
     else delete cachedBalances[accountKey];
   });
+  updateBadge();
 });
+
+/**
+ * The toolbar badge counts accounts whose points expire within
+ * EXPIRY_WINDOW_DAYS (expiry.js): red when the soonest is within URGENT_DAYS,
+ * amber otherwise, blank when none. It sits beside the icon states.
+ */
+function updateBadge() {
+  const items = getExpiring(Object.values(cachedBalances || {}));
+  chrome.action.setBadgeText({ text: items.length ? String(items.length) : "" });
+  if (!items.length) return;
+  const urgent = items[0].daysLeft <= URGENT_DAYS;
+  chrome.action.setBadgeBackgroundColor({ color: urgent ? "#dc2626" : "#d97706" });
+  chrome.action.setBadgeTextColor({ color: "#ffffff" });
+}
 
 // Listen for messages from content.js and popup.js
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
@@ -148,13 +164,16 @@ function processScrapedData(data) {
   } else {
     // Balance has not changed, but we successfully checked it.
     // Throttle storage writes (updates to lastUpdated) to once per minute to avoid sync write quota limits.
-    // A tier change is saved at once, since the account key no longer includes it.
+    // A change of tier or expiry is saved at once, since the balance alone would not show it.
     const prevUpdated = existingData.lastUpdated;
     const elapsed = Date.now() - new Date(prevUpdated).getTime();
-    if (elapsed > 60000 || existingData.programName !== data.programName) {
-      // Update the lastUpdated timestamp and tier only
+    const keptFields = ["programName", "expiresOn", "expiringAmount"].filter(
+      (field) => field in data,
+    );
+    if (elapsed > 60000 || keptFields.some((field) => existingData[field] !== data[field])) {
+      // Update the lastUpdated timestamp, tier and expiry only
       existingData.lastUpdated = data.lastUpdated;
-      existingData.programName = data.programName;
+      keptFields.forEach((field) => (existingData[field] = data[field]));
       cachedBalances[key] = existingData;
       saveAccount(cachedBalances[key]);
     }
